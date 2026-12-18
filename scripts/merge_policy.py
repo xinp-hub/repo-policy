@@ -167,6 +167,8 @@ class PullRequest:
     # signature is the one identity claim on a commit that cannot be typed in; and a
     # branch that requires signed commits would refuse to merge these anyway.
     unverified: tuple[str, ...] = ()
+    # Set only by the trusted base workflow on the designated repository and branch.
+    allow_triage_doc: bool = False
 
 
 @dataclass
@@ -327,6 +329,17 @@ def identity_reasons(pr: PullRequest, authors: frozenset[str]) -> list[str]:
     return reasons
 
 
+def allowed_path(pr: PullRequest, f: FileChange, count: int) -> bool:
+    return in_tier1_paths(f.path) or (
+        pr.allow_triage_doc
+        and count == 1
+        and f.path == "tools/agent_eval/README.md"
+        and f.status == "M"
+        and f.old_mode == f.new_mode == REGULAR_FILE
+        and not any("\0" in line for line in f.removed)
+    )
+
+
 def classify_change(
     pr: PullRequest, files: list[FileChange], *, api_break: bool, authors: frozenset[str]
 ) -> list[str]:
@@ -341,7 +354,7 @@ def classify_change(
         reasons.append("griffe reports a breaking change to the public API (HG2)")
     removed_tests = added_tests = 0
     for f in files:
-        if not in_tier1_paths(f.path):
+        if not allowed_path(pr, f, len(files)):
             reasons.append(f"{f.path}: outside the paths Tier 1 may touch")
         reasons += file_shape_reasons(f) + release_reasons(f)
         removed_tests += sum(1 for ln in f.removed if TEST_DEF.match(ln))
@@ -379,7 +392,10 @@ def classify(
     if pr.unverified:
         listed = pr.unverified[:MAX_LISTED]
         shas = ", ".join(listed) + (" ..." if len(pr.unverified) > MAX_LISTED else "")
-        return Decision(2, [f"commits not verified by GitHub (unsigned or bad signature): {shas}"])
+        reasons = [f"commits not verified by GitHub (unsigned or bad signature): {shas}"]
+        if pr.author != DEPENDABOT and any(not allowed_path(pr, f, len(files)) for f in files):
+            reasons.append("Also outside the paths Tier 1 may touch")
+        return Decision(2, reasons)
     if pr.author == DEPENDABOT:
         return classify_dependabot(pr, files, deps or [])
     if pr.author not in authors:
@@ -465,6 +481,13 @@ def pull_request_from_event(commits: list, pushers: list) -> PullRequest:
     head_repo = (pr["head"].get("repo") or {}).get("full_name")
     return PullRequest(
         author=pr["user"]["login"],
+        allow_triage_doc=(
+            os.environ.get("ALLOW_PYDIGGS_TRIAGE_DOC") == "true"
+            and os.environ.get("GITHUB_EVENT_NAME") == "pull_request_target"
+            and os.environ.get("GITHUB_REPOSITORY") == "xinp-hub/pydiggs"
+            and pr["base"]["repo"]["full_name"] == "xinp-hub/pydiggs"
+            and pr["base"].get("ref") == "master"
+        ),
         is_fork=head_repo != pr["base"]["repo"]["full_name"],
         draft=bool(pr.get("draft")),
         labels=frozenset(label["name"] for label in pr.get("labels", [])),

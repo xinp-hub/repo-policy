@@ -29,11 +29,13 @@ A tag can be moved; a SHA cannot. The caller stays responsible for everything th
 decision binding, and none of it lives here:
 
 - run the merge policy under `pull_request_target`, so the workflow file and the SHA it pins
-  are the base branch's, and check the pull request out as data that is never installed,
-  imported or run;
+  are the base branch's, and fetch the PR ref as Git objects into the trusted base checkout.
+  Verify the fetched commit against the event before computing the diff. The
+  actions read the two commits directly and need no PR files in the working tree.
+  Keep any temporary Griffe analysis in a read-only job without secrets or caches.
 - keep the merge App's key in an environment that only the default branch can use;
 - classify every change to `.github/` (and therefore every bump of these pins) as Tier 2,
-  which `merge_policy.py` does: Tier 1 is an allowlist of `src/`, `tests/`, `docs/`,
+  which `merge_policy.py` does: by default Tier 1 is an allowlist of `src/`, `tests/`, `docs/`,
   `README.md` and `CHANGELOG.md`, and Tier 0 is only `uv.lock` and `pyproject.toml`.
 
 A release is always Tier 2, although its files sit on Tier 1 paths: `merge_policy.py` holds
@@ -56,6 +58,20 @@ as `## [1.7.0]` to `CHANGELOG.md`, or carries the `release` label.
     api-break: ${{ steps.api.outputs.break }}
     authors: ${{ vars.AUTOMERGE_AUTHORS }}
 ```
+
+#### Optional pyDIGGS documentation pilot
+
+The classifier input `allow-pydiggs-triage-doc` defaults to `"false"`. After a
+reviewed policy release, pin the new commit SHA in a separate human-reviewed
+change to the pyDIGGS base workflow. Set this input to the literal `"true"`
+under the classify step's `with` block only after approval. Never derive it
+from pull request data. Omit it again to disable the pilot.
+
+Only a `pull_request_target` run for `xinp-hub/pydiggs` targeting `master`
+can use this exception. The sole change must edit the existing regular file
+`tools/agent_eval/README.md` without changing its mode. This expands path
+eligibility only. Signature, author, hold, diff and independent review checks
+still apply. Mixed changes go to human review.
 
 ### review
 

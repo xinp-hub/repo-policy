@@ -9,7 +9,7 @@ name: Merge policy review
 description: Ask the configured reviewer for a verdict on a Tier 1 pull request; it can only withhold a merge.
 inputs:
   working-directory:
-    description: Checkout of the pull request with full history. Read as data, never executed.
+    description: Trusted base checkout containing the verified PR commit in its Git object database.
     required: true
   base:
     description: The base commit. Under pull_request_target, github.sha.

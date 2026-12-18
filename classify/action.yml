@@ -1,13 +1,13 @@
 # Decide a pull request's risk tier from its author, files and diff (scripts/merge_policy.py).
 #
-# Call it from a pull_request_target workflow, pinned by commit SHA, with the pull request
-# checked out as data in `working-directory`. Every input reaches the shell through `env:`:
+# Call it from a pull_request_target workflow, pinned by commit SHA, with both commits
+# available in the trusted base checkout. Every input reaches the shell through `env:`:
 # a ${{ }} expression pasted into a script is code, an environment variable is data.
 name: Merge policy classify
 description: Decide a pull request's risk tier (0, 1 or 2) deterministically from its author, files and diff.
 inputs:
   working-directory:
-    description: Checkout of the pull request with full history. Read as data, never executed.
+    description: Trusted base checkout containing the verified PR commit in its Git object database.
     required: true
   base:
     description: The base commit. Under pull_request_target, github.sha.
@@ -33,6 +33,10 @@ inputs:
     description: Logins allowed to reach Tier 1 (the AUTOMERGE_AUTHORS variable).
     required: false
     default: ""
+  allow-pydiggs-triage-doc:
+    description: Permit an isolated edit to the pyDIGGS agent evaluation README to enter Tier 1 review.
+    required: false
+    default: "false"
 outputs:
   tier:
     description: The risk tier, 0, 1 or 2.
@@ -51,6 +55,7 @@ runs:
         PUSHERS_JSON: ${{ inputs.pushers-json }}
         DEPS_JSON: ${{ inputs.deps-json }}
         API_BREAK: ${{ inputs.api-break }}
+        ALLOW_PYDIGGS_TRIAGE_DOC: ${{ inputs.allow-pydiggs-triage-doc }}
         AUTOMERGE_AUTHORS: ${{ inputs.authors }}
       run: |
         set -euo pipefail

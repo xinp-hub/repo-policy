@@ -13,8 +13,8 @@ The command also gets the verdict's JSON Schema, as `$AGENT_REVIEW_SCHEMA` (the 
 itself) and `$AGENT_REVIEW_SCHEMA_FILE` (a path), so a CLI with structured output can have
 the model's answer validated before it ever reaches this script -- for Claude Code,
 `--output-format json --json-schema "$AGENT_REVIEW_SCHEMA"`. Two output shapes are
-accepted: such a CLI envelope carrying the verdict in `structured_output`, or plain text
-that ends with exactly one verdict object.
+accepted: such a CLI envelope carrying the verdict in `structured_output`, or a single
+bare verdict object. Send any diagnostic text to stderr.
 
 The verdict only ever *withholds* a merge. Which pull requests can auto-merge at all is
 decided beforehand by merge_policy.py from the diff, so a pull request that talks the
@@ -55,7 +55,7 @@ NON_BLOCKING = frozenset({"minor", "nit"})
 PASSTHROUGH = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "NODE_OPTIONS")
 
 VERDICT_SCHEMA = """\
-End your reply with exactly one JSON object, and nothing after it:
+Return exactly one JSON object without prose or Markdown fences:
 
 {"verdict": "approve" | "request_changes",
  "summary": "<one paragraph>",
@@ -165,63 +165,67 @@ VERDICT_JSON_SCHEMA = {
 }
 
 
+def unique_fields(pairs: list[tuple[str, object]]) -> dict:
+    """Never let a later JSON key silently replace a verdict or finding."""
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return fields
+
+
+def valid_finding(item: object) -> bool:
+    return (
+        isinstance(item, dict)
+        and item.keys() <= {"severity", "message", "line", "file"}
+        and isinstance(item.get("severity"), str)
+        and item["severity"] in SEVERITIES
+        and isinstance(item.get("message"), str)
+        and (item.get("file") is None or isinstance(item["file"], str))
+        and (item.get("line") is None or type(item["line"]) is int)
+    )
+
+
+def valid_verdict(item: object) -> bool:
+    """Enforce VERDICT_JSON_SCHEMA locally even when the CLI claims validation."""
+    return (
+        isinstance(item, dict)
+        and item.keys() == {"verdict", "summary", "findings"}
+        and item["verdict"] in ("approve", "request_changes")
+        and isinstance(item["summary"], str)
+        and isinstance(item["findings"], list)
+        and all(valid_finding(f) for f in item["findings"])
+    )
+
+
 def extract_verdict(output: str) -> dict | None:
-    """The verdict from a structured-output envelope, or from text ending in one.
-
-    An envelope that reports an error, or whose structured output is not a verdict, gives
-    None: a CLI that validated nothing is not trusted to have validated something.
-    """
+    """Require one complete JSON document. Never search for an approval inside a reply."""
     try:
-        envelope = json.loads(output.strip())
-    except json.JSONDecodeError:
-        return parse_verdict(output)
-    if isinstance(envelope, dict) and "structured_output" in envelope:
-        structured = envelope["structured_output"]
-        if envelope.get("is_error") or not isinstance(structured, dict):
-            return None
-        return structured if "verdict" in structured else None
-    if isinstance(envelope, dict) and "verdict" in envelope:
-        return envelope
-    return None
-
-
-def parse_verdict(text: str) -> dict | None:
-    """The one verdict object the output ends with, or None.
-
-    The output must contain exactly one JSON object with a "verdict" key, and it must run
-    to the end of the output (a closing Markdown fence is allowed). A second one anywhere
-    -- an earlier draft, a nested one, a quoted example -- makes the answer ambiguous.
-    """
-    body = re.sub(r"\s*```\s*$", "", text.rstrip())
-    decoder = json.JSONDecoder()
-    found: list[tuple[int, dict]] = []
-    for m in re.finditer(r"\{", body):
-        try:
-            obj, end = decoder.raw_decode(body, m.start())
-        except json.JSONDecodeError:
-            continue
-        if isinstance(obj, dict) and "verdict" in obj:
-            found.append((end, obj))
-    if len(found) != 1 or found[0][0] != len(body):
+        envelope = json.loads(output, object_pairs_hook=unique_fields)
+    except (ValueError, RecursionError):
         return None
-    return found[0][1]
+    if isinstance(envelope, dict) and "structured_output" in envelope:
+        if (
+            envelope.get("is_error", False) is not False
+            or envelope.get("error") is not None
+            or "verdict" in envelope
+        ):
+            return None
+        envelope = envelope["structured_output"]
+    return envelope if valid_verdict(envelope) else None
 
 
 def judge(verdict: dict | None) -> tuple[bool, list[str]]:
     """Approved only on an explicit approve whose findings are all minor or nit."""
     if verdict is None:
         return False, ["the reviewer returned no single, final verdict"]
-    findings = verdict.get("findings", [])
-    if not isinstance(findings, list) or not all(isinstance(f, dict) for f in findings):
-        return False, ["the verdict's findings are not a list of objects"]
-    severities = [str(f.get("severity", "")).strip().lower() for f in findings]
+    if not valid_verdict(verdict):
+        return False, ["the reviewer verdict does not match the required schema"]
+    findings = verdict["findings"]
+    severities = [f["severity"] for f in findings]
     notes = [
         f"{sev or '?'}: {f.get('file', '?')}:{f.get('line') or '-'} {f.get('message', '')}".strip()
         for sev, f in zip(severities, findings, strict=True)
     ]
-    unknown = sorted({s for s in severities if s not in SEVERITIES})
-    if unknown:
-        return False, [f"unknown severity {', '.join(map(repr, unknown))}", *notes]
     if verdict.get("verdict") != "approve":
         return False, ["the reviewer requested changes", *notes]
     blocking = [s for s in severities if s not in NON_BLOCKING]
@@ -324,24 +328,30 @@ def failure_detail(stdout: str, stderr: str) -> str:
 def first_verdict(reviewers: list[Reviewer], prompt: str) -> tuple[dict | None, list[str]]:
     """Ask each reviewer in turn until one gives a verdict; return it and what happened.
 
-    Only an *unavailable* reviewer -- a timeout, a non-zero exit, no parseable verdict --
-    hands over to the next. A verdict of either kind ends the search: falling back after
-    "request changes" would let a pull request shop for the reviewer that says yes.
+    Only a reviewer with empty or whitespace-only stdout may yield to a
+    fallback. Any other output could contain a decision, even after a timeout.
+    An invalid or incomplete response requires human review.
     """
     log: list[str] = []
     for reviewer in reviewers:
         try:
             code, output, errors = run_reviewer(reviewer, prompt)
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc:
             log.append(f"{reviewer.label} reviewer did not answer within {TIMEOUT_S} s")
+            if exc.output and exc.output.strip():
+                return None, log
             continue
         if code != 0:
             detail = failure_detail(output, errors)
             log.append(f"{reviewer.label} reviewer exited with status {code} ({detail})")
+            if output.strip():
+                return None, log
             continue
         verdict = extract_verdict(output)
         if verdict is None:
             log.append(f"{reviewer.label} reviewer returned no single, final verdict")
+            if output.strip():
+                return None, log
             continue
         log.append(f"verdict from the {reviewer.label} reviewer")
         return verdict, log

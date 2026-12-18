@@ -1,0 +1,4 @@
+# LF in every checkout. Git for Windows defaults to core.autocrlf=true, which would check
+# these files out with CRLF, and `export_policy.py check` would then report every file of a
+# faithful clone as changed.
+* text=auto eol=lf
